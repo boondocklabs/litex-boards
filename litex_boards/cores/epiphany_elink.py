@@ -45,11 +45,15 @@ class ELinkTXWide(Module):
             self.frame.eq(0b1111),
             # Holding FRAME high sends another payload at the receiver's
             # implicit next address. WAIT ends the burst after this payload.
-            If(~wait & fifo.readable & can_extend & burst_write & (next_address == fifo.dout[11:40]),
+            If(~wait & fifo.readable,
                 fifo.re.eq(1),
-            ).Else(NextState("GAP")),
+                # A full header starts with a deasserted FRAME pair, which
+                # separates it from the preceding packet without an idle group.
+                If(~(can_extend & burst_write & (next_address == fifo.dout[11:40])),
+                    NextState("HEADER"),
+                ),
+            ).Else(NextState("IDLE")),
         )
-        fsm.act("GAP", NextState("IDLE"))
 
 
 class ELinkRX(Module):

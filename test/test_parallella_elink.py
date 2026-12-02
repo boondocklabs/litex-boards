@@ -89,6 +89,7 @@ class TestELink(unittest.TestCase):
         wait = Signal(reset=1)
         dut.submodules.tx = tx = ELinkTXWide(fifo, wait)
         frames = []
+        header_cycles = []
 
         def bench():
             for item in packets:
@@ -99,9 +100,11 @@ class TestELink(unittest.TestCase):
             yield wait.eq(0)
             remaining_stall = 0
             framed = False
-            for _ in range(4 * len(packets) + 15):
+            for cycle in range(4 * len(packets) + 15):
                 yield
                 frame, data = (yield tx.frame), (yield tx.data)
+                if frame == 0b0111:
+                    header_cycles.append(cycle)
                 for pair in range(4):
                     if frame & (1 << (3 - pair)):
                         if not framed:
@@ -120,7 +123,7 @@ class TestELink(unittest.TestCase):
                         yield wait.eq(0)
 
         run_simulation(dut, bench())
-        return frames
+        return frames, header_cycles
 
     def test_transmit_sequential_writes_as_bursts(self):
         addresses = [0x80804000, 0x80804008, 0x80804010, 0x80804020, 0x80804028,
@@ -130,14 +133,21 @@ class TestELink(unittest.TestCase):
         packets[5] += (0, 3)     # Reads always carry their own header.
         packets[6] += (1, 3, 5)  # Special control mode always carries its own header.
         expected = [wire_pairs(*item) for item in packets]
-        self.assertEqual(self.transmit_frames(packets),
-                         [expected[0] + expected[1][3:] + expected[2][3:]] + expected[3:])
+        frames, _ = self.transmit_frames(packets)
+        self.assertEqual(frames, [expected[0] + expected[1][3:] + expected[2][3:]] + expected[3:])
+
+    def test_transmit_reads_in_consecutive_frame_groups(self):
+        packets = [(0x80804000 + 8 * i, 0, 0x810d8000 + 8 * i, 0) for i in range(4)]
+        frames, headers = self.transmit_frames(packets)
+        self.assertEqual(frames, [wire_pairs(*item) for item in packets])
+        self.assertEqual([cycle - headers[0] for cycle in headers], [0, 2, 4, 6])
 
     def test_transmit_wait_ends_burst_and_preserves_queued_payloads(self):
         packets = [(0x80804000 + 8 * i, 0x12345670 + i, 0x90abcdef - i) for i in range(3)]
         expected = [wire_pairs(*item) for item in packets]
-        self.assertEqual(self.transmit_frames(packets, stall_after_header=True),
-                         [expected[0], expected[1] + expected[2][3:]])
+        frames, headers = self.transmit_frames(packets, stall_after_header=True)
+        self.assertEqual(frames, [expected[0], expected[1] + expected[2][3:]])
+        self.assertGreater(headers[1] - headers[0], 2)
 
 
 class TestPacketFIFO(unittest.TestCase):
