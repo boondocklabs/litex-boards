@@ -14,242 +14,7 @@ from litex_boards.platforms import adapteva_parallella
 
 # Epiphany eLink -----------------------------------------------------------------------------------
 
-class EpiphanyELink(Module):
-    """ARM-to-Epiphany MMIO via GP1 and the Parallella reference eLink RTL."""
-
-    def __init__(self, platform, bus, source, build_dir, dma=None, external=None, external_enable=None):
-        source = Path(source).resolve()
-        root = source / "src"
-        groups = ("common", "emesh", "emmu", "axi", "emailbox", "edma", "elink")
-        if not (root / "elink/hdl/axi_elink.v").is_file():
-            raise ValueError("--elink-source must point to the pinned Parallella OH checkout.")
-        for group in groups:
-            for filename in sorted((root / group / "hdl").glob("*.v")):
-                if filename.name not in ("erx_clocks.v", "erx.v", "elink.v", "axi_elink.v"):
-                    platform.add_source(str(filename), language="systemverilog")
-        platform.add_verilog_include_path(str(root / "elink/hdl"))
-        platform.toolchain.pre_synthesis_commands.append(
-            "set_property verilog_define CFG_ASIC=0 [current_fileset]")
-        generated = Path(build_dir).resolve()
-        generated.mkdir(parents=True, exist_ok=True)
-        fifo = generated / "fifo_async_104x32.xci"
-        fifo.write_bytes((root / "xilibs/ip/fifo_async_104x32.xci").read_bytes())
-        platform.add_ip(str(fifo))
-
-        # IDELAYCTRL needs reset held until its reference clock is stable.
-        clocks = (root / "elink/hdl/erx_clocks.v").read_text()
-        clocks = clocks.replace(
-            "assign idelay_reset =  (reset_state[2:0]==`RX_RESET_ALL);",
-            "assign idelay_reset = (reset_state[2:0]==`RX_RESET_ALL) | ~pll_locked_sync;")
-        # Count recovered RX clock edges.
-        clocks = clocks.replace("// Outputs", "// Outputs\n   rx_diagnostics,", 1)
-        clocks = clocks.replace("endmodule", """
-   output [25:0] rx_diagnostics;
-   reg [23:0] rx_count = 0;
-   reg [23:0] rx_gray = 0;
-   (* ASYNC_REG = "TRUE" *) reg [23:0] rx_gray_sync0, rx_gray_sync1;
-   always @(posedge rx_lclk) begin
-      rx_count <= rx_count + 1'b1;
-      rx_gray <= rx_count ^ (rx_count >> 1);
-   end
-   always @(posedge sys_clk) begin
-      rx_gray_sync0 <= rx_gray;
-      rx_gray_sync1 <= rx_gray_sync0;
-   end
-   assign rx_diagnostics = {rx_gray_sync1, idelay_ready, pll_locked_sync};
-endmodule""", 1)
-        patched = generated / "parallella_erx_clocks.v"
-        patched.write_text(clocks)
-        platform.add_source(str(patched), language="systemverilog")
-        for module, instance in (
-            ("erx", "erx_clocks erx_clocks("),
-            ("elink", "erx(.rx_active"),
-            ("axi_elink", "   elink(\n"),
-        ):
-            rtl = (root / "elink/hdl" / f"{module}.v").read_text()
-            rtl = rtl.replace("// Outputs", "// Outputs\n   rx_diagnostics,", 1)
-            rtl = rtl.replace("endmodule", "output [25:0] rx_diagnostics;\nendmodule", 1)
-            opening = instance.index("(") + 1
-            rtl = rtl.replace(instance, instance[:opening] + ".rx_diagnostics(rx_diagnostics),"
-                              + instance[opening:], 1)
-            if module == "axi_elink" and dma is not None:
-                rtl = self.add_dma_packet_ports(rtl, external is not None)
-            patched = generated / f"parallella_{module}.v"
-            patched.write_text(rtl)
-            platform.add_source(str(patched), language="systemverilog")
-
-        rx = platform.request("elink_rx")
-        tx = platform.request("elink_tx")
-        tx_wr_wait = platform.request("elink_tx_wr_wait")
-        rx_wait = platform.request("elink_rx_wait")
-        cclk = platform.request("epiphany_clk")
-        platform.add_period_constraint(rx.clk_p, 3.333)
-        platform.add_platform_command(
-            "set_false_path -to [get_pins -hier -filter "
-            "{{NAME =~ *rx_gray_sync0_reg*/D}}]")
-        # These crossings drive asynchronous reset synchronizers.
-        for path in (
-            "erx/erx_fifo/rxwr_fifo/sync_reset",
-            "erx/erx_clocks/rsync_io",
-            "erx/erx_clocks/rsync_core",
-        ):
-            platform.add_platform_command(
-                "set_false_path -to [get_pins axi_elink/elink/" + path + "/*/CLR]")
-        self.active = Signal()
-        self.rx_diagnostics = Signal(26)
-        self.chip_nreset = Signal()
-        self.comb += platform.request("epiphany_reset_n").eq(self.chip_nreset)
-        ports = dict(
-            o_elink_active=self.active,
-            o_rx_diagnostics=self.rx_diagnostics,
-            i_sys_clk=ClockSignal("ps7"),
-            i_sys_nreset=~ResetSignal("ps7"),
-            i_s_axi_aresetn=~ResetSignal("ps7"),
-            # This target accepts host MMIO only. Keep the outbound AXI
-            # master in reset so Epiphany cannot issue transactions into PS.
-            i_m_axi_aresetn=0,
-            i_m_axi_awready=0, i_m_axi_wready=0, i_m_axi_arready=0,
-            i_m_axi_bid=Constant(0, 6), i_m_axi_bresp=Constant(0, 2), i_m_axi_bvalid=0,
-            i_m_axi_rid=Constant(0, 6), i_m_axi_rdata=Constant(0, 64),
-            i_m_axi_rresp=Constant(0, 2), i_m_axi_rlast=0, i_m_axi_rvalid=0,
-            o_chip_nreset=self.chip_nreset,
-            o_cclk_p=cclk.p, o_cclk_n=cclk.n,
-            i_rxi_lclk_p=rx.clk_p, i_rxi_lclk_n=rx.clk_n,
-            i_rxi_data_p=rx.data_p, i_rxi_data_n=rx.data_n,
-            i_rxi_frame_p=rx.frame_p, i_rxi_frame_n=rx.frame_n,
-            o_txo_lclk_p=tx.clk_p, o_txo_lclk_n=tx.clk_n,
-            o_txo_data_p=tx.data_p, o_txo_data_n=tx.data_n,
-            o_txo_frame_p=tx.frame_p, o_txo_frame_n=tx.frame_n,
-            o_rxo_rd_wait_p=rx_wait.rd_p, o_rxo_rd_wait_n=rx_wait.rd_n,
-            o_rxo_wr_wait_p=rx_wait.wr_p, o_rxo_wr_wait_n=rx_wait.wr_n,
-            i_txi_rd_wait_p=platform.request("elink_tx_rd_wait"), i_txi_rd_wait_n=0,
-            i_txi_wr_wait_p=tx_wr_wait.p, i_txi_wr_wait_n=tx_wr_wait.n,
-        )
-        for channel, fields in (
-            ("aw", ("id", "addr", "burst", "cache", "lock", "len", "size", "prot", "qos", "valid")),
-            ("ar", ("id", "addr", "burst", "cache", "lock", "len", "size", "prot", "qos", "valid")),
-            ("w",  ("id", "data", "strb", "last", "valid")),
-            ("b",  ("ready",)),
-            ("r",  ("ready",)),
-        ):
-            for field in fields:
-                signal = getattr(getattr(bus, channel), field)
-                if field == "len":
-                    signal = Cat(signal, Constant(0, 4))
-                elif field == "lock":
-                    signal = signal[0]
-                ports[f"i_s_axi_{channel}{field}"] = signal
-        for channel, fields in (
-            ("aw", ("ready",)), ("ar", ("ready",)), ("w", ("ready",)),
-            ("b", ("id", "resp", "valid")), ("r", ("id", "data", "last", "resp", "valid")),
-        ):
-            for field in fields:
-                ports[f"o_s_axi_{channel}{field}"] = getattr(getattr(bus, channel), field)
-        if dma is not None:
-            ports.update(
-                i_dma_tx_valid=dma.tx.valid, i_dma_tx_write=dma.write,
-                i_dma_tx_packet=dma.tx.packet, o_dma_tx_ready=dma.tx.ready,
-                o_dma_rx_valid=dma.rx.valid, o_dma_rx_packet=dma.rx.packet,
-                i_dma_rx_ready=dma.rx.ready,
-                o_dma_push_valid=dma.push.valid, o_dma_push_packet=dma.push.packet,
-                i_dma_push_ready=dma.push.ready,
-            )
-        if external is not None:
-            ports.update(i_external_enable=external_enable,
-                         i_m_axi_aresetn=~ResetSignal("ps7"))
-            for channel, outputs, inputs in (
-                ("aw", ("id", "addr", "len", "size", "burst", "lock", "cache", "prot", "qos", "valid"), ("ready",)),
-                ("ar", ("id", "addr", "len", "size", "burst", "lock", "cache", "prot", "qos", "valid"), ("ready",)),
-                ("w", ("id", "data", "strb", "last", "valid"), ("ready",)),
-                ("b", ("ready",), ("id", "resp", "valid")),
-                ("r", ("ready",), ("id", "data", "last", "resp", "valid")),
-            ):
-                for direction, fields in (("o", outputs), ("i", inputs)):
-                    for field in fields:
-                        signal = getattr(getattr(external, channel), field)
-                        if field == "len":
-                            signal = Cat(signal, Signal(4))
-                        elif field == "lock":
-                            lock = Signal()
-                            self.comb += signal.eq(lock)
-                            signal = lock
-                        ports[f"{direction}_m_axi_{channel}{field}"] = signal
-        self.specials += Instance("axi_elink", **ports)
-
-    @staticmethod
-    def add_dma_packet_ports(rtl, external):
-        # Interpose at the OH packet interface. The original esaxi instance
-        # still services GP1, including register access and its own responses.
-        rtl = rtl.replace("// Outputs", """dma_tx_valid, dma_tx_write, dma_tx_packet, dma_tx_ready,
-   dma_rx_valid, dma_rx_packet, dma_rx_ready,
-   dma_push_valid, dma_push_packet, dma_push_ready,
-   // Outputs""", 1)
-        rtl = rtl.replace("endmodule", """
-   input dma_tx_valid, dma_tx_write, dma_rx_ready;
-   input [103:0] dma_tx_packet;
-   output dma_tx_ready, dma_rx_valid;
-   output [103:0] dma_rx_packet;
-   wire cpu_wr_access, cpu_rd_access, cpu_rr_wait;
-   wire [103:0] cpu_wr_packet, cpu_rd_packet;
-   input dma_push_ready;
-   output dma_push_valid;
-   output [103:0] dma_push_packet;
-   assign dma_push_valid = rxwr_access;
-   assign dma_push_packet = rxwr_packet;
-   wire dma_response = rxrr_packet[23]; // destination bit 15, reserved for DMA
-   assign dma_tx_ready = dma_tx_write ? !(cpu_wr_access | txwr_wait)
-                                     : !(cpu_rd_access | txrd_wait);
-   assign txwr_access = cpu_wr_access | (dma_tx_valid & dma_tx_write & dma_tx_ready);
-   assign txrd_access = cpu_rd_access | (dma_tx_valid & !dma_tx_write & dma_tx_ready);
-   assign txwr_packet = cpu_wr_access ? cpu_wr_packet : dma_tx_packet;
-   assign txrd_packet = cpu_rd_access ? cpu_rd_packet : dma_tx_packet;
-   assign rxrr_wait = dma_response ? !dma_rx_ready : cpu_rr_wait;
-   assign dma_rx_valid = rxrr_access & dma_response;
-   assign dma_rx_packet = rxrr_packet;
-endmodule""", 1)
-        start = rtl.index("   esaxi #")
-        end = rtl.index("   /*emaxi", start)
-        cpu = rtl[start:end]
-        for original, replacement in (
-            ("txwr_access", "cpu_wr_access"), ("txwr_packet", "cpu_wr_packet"),
-            ("txrd_access", "cpu_rd_access"), ("txrd_packet", "cpu_rd_packet"),
-            ("rxrr_wait", "cpu_rr_wait"),
-        ):
-            cpu = cpu.replace(original, replacement)
-        cpu = cpu.replace("(rxrr_access)", "(rxrr_access & !dma_response)")
-        master = rtl[end:].replace("(rxwr_wait)", "(external_wr_wait)", 1)
-        master = master.replace("(rxwr_access)", "(rxwr_access & external_write)", 1)
-        route = """
-   wire external_wr_wait;
-   wire external_write = 1'b0;
-   assign rxwr_wait = external_write ? external_wr_wait : !dma_push_ready;
-"""
-        if external:
-            # Both eMesh destinations are restricted to the 32 MiB DDR carve-out.
-            # Replace the top seven address bits before emaxi forms AXI bursts.
-            route = """
-   input external_enable;
-   wire external_wr_wait, external_rd_wait;
-   wire external_write = external_enable && rxwr_packet[39:33] == 7'h47;
-   wire external_read = external_enable && rxrd_packet[39:33] == 7'h47;
-   wire [103:0] external_wr_packet = {rxwr_packet[103:40], 7'h1f, rxwr_packet[32:0]};
-   wire [103:0] external_rd_packet = {rxrd_packet[103:40], 7'h1f, rxrd_packet[32:0]};
-   assign rxwr_wait = external_write ? external_wr_wait : !dma_push_ready;
-   assign rxrd_wait = external_read && external_rd_wait;
-"""
-            master = master.replace("(rxrd_wait)", "(external_rd_wait)", 1)
-            master = master.replace("(rxrd_access)", "(rxrd_access & external_read)", 1)
-            master = master.replace("(rxwr_packet[PW-1:0])", "(external_wr_packet)", 1)
-            master = master.replace("(rxrd_packet[PW-1:0])", "(external_rd_packet)", 1)
-            prefix = rtl[:start].replace("dma_push_valid, dma_push_packet, dma_push_ready,",
-                              "dma_push_valid, dma_push_packet, dma_push_ready, external_enable,", 1)
-            prefix = prefix.replace("assign dma_push_valid = rxwr_access;",
-                              "assign dma_push_valid = rxwr_access & !external_write;", 1)
-        else:
-            prefix = rtl[:start]
-        return prefix + cpu + route + master
-
-
+from litex_boards.cores.epiphany_elink import EpiphanyELink
 
 
 # eLink DMA ----------------------------------------------------------------------------------------
@@ -549,7 +314,7 @@ class ELinkHPDMA(Module):
 class BaseSoC(Module):
     """PS-hosted LiteX CSRs at 0x40000000, using the board bootloader's PS setup."""
 
-    def __init__(self, variant="z7010", toolchain="vivado", elink_source=None, build_dir="build", with_elink_dma=False, with_elink_hp_dma=False, with_elink_ddr=False):
+    def __init__(self, variant="z7010", toolchain="vivado", elink_source=None, build_dir="build", with_elink_dma=False, with_elink_hp_dma=False, with_elink_ddr=False, with_elink=False):
         self.platform = platform = adapteva_parallella.Platform(variant=variant, toolchain=toolchain)
         self.submodules.ps = ps = Zynq7000(platform, "standard")
         # This port is absent from the PS7 IP in Vivado 2017.2.
@@ -565,9 +330,9 @@ class BaseSoC(Module):
         hp = ps.add_axi_hp_slave(data_width=64, clock_freq=100e6) if with_elink_hp_dma else None
         external = ps.add_axi_hp_slave(data_width=64, clock_freq=100e6) if with_elink_ddr else None
         external_enable = CSRStorage(1, name="external_enable") if with_elink_ddr else None
-        if (with_elink_dma or with_elink_hp_dma) and elink_source is None:
+        if (with_elink_dma or with_elink_hp_dma) and not (with_elink or elink_source):
             raise ValueError("--with-elink-dma requires --elink-source")
-        if elink_source is not None:
+        if with_elink or elink_source is not None:
             # PS I2C0 reaches the board's VDD_DSP regulator through PL.
             ps.add_ps7_config({
                 "PCW_I2C0_PERIPHERAL_ENABLE": 1,
@@ -598,7 +363,7 @@ class BaseSoC(Module):
                     ("rx", [("valid", 1), ("ready", 1), ("packet", 104)]),
                     ("push", [("valid", 1), ("ready", 1), ("packet", 104)]),
                 ])
-            self.submodules.elink = EpiphanyELink(platform, link, elink_source, build_dir, packet_dma,
+            self.submodules.elink = EpiphanyELink(platform, link, packet_dma,
                                                  external, external_enable.storage if with_elink_ddr else None)
 
         lite = axi.AXILiteInterface(data_width=32, address_width=32)
@@ -624,7 +389,7 @@ class BaseSoC(Module):
             self.submodules.dma = ClockDomainsRenamer("ps7")(ELinkHPDMA(packet_dma, hp))
         self.submodules += ClockDomainsRenamer("ps7")(axi.AXILite2CSR(csr_lite, csr))
         registers = [ident, scratch]
-        if elink_source is not None:
+        if with_elink or elink_source is not None:
             status = CSRStatus(32, name="elink_status")
             self.comb += status.status.eq(Cat(self.elink.active, self.elink.chip_nreset))
             diag = CSRStatus(32, name="elink_diagnostics")
@@ -648,19 +413,20 @@ def main():
                                  description="PS-hosted LiteX CSR test on Adapteva Parallella.")
     parser.add_target_argument("--variant", default="z7010", choices=("z7010", "z7020"),
                                help="Select the Zynq device on the board.")
-    parser.add_target_argument("--elink-source", type=Path, help="Path to the Parallella OH eLink RTL checkout.")
+    parser.add_target_argument("--elink-source", type=Path, help="Deprecated compatibility option; enables native eLink.")
     dma_options = parser.target_group.add_mutually_exclusive_group()
     dma_options.add_argument("--with-elink-hp-dma", action="store_true", help="Add the HP0 DDR DMA engine.")
     dma_options.add_argument("--with-elink-dma", action="store_true", help="Add the SRAM staging DMA engine.")
     parser.add_target_argument("--with-elink-ddr", action="store_true",
                                help="Add bounded Epiphany access to reserved DDR through HP1.")
+    parser.add_target_argument("--with-elink", action="store_true", help="Add the native Migen eLink controller.")
     args = parser.parse_args()
     if args.load:
         parser.error("Program the bitstream from Linux with parallella-fpga-load.")
     if args.build:
         builder_args = parser.builder_argdict
         build_dir = builder_args["output_dir"] or f"build/parallella-{args.variant}"
-        soc = BaseSoC(variant=args.variant, toolchain=args.toolchain, elink_source=args.elink_source, build_dir=build_dir, with_elink_dma=args.with_elink_dma, with_elink_hp_dma=args.with_elink_hp_dma, with_elink_ddr=args.with_elink_ddr)
+        soc = BaseSoC(variant=args.variant, toolchain=args.toolchain, elink_source=args.elink_source, build_dir=build_dir, with_elink_dma=args.with_elink_dma, with_elink_hp_dma=args.with_elink_hp_dma, with_elink_ddr=args.with_elink_ddr, with_elink=args.with_elink)
         soc.platform.build(soc, build_name="parallella", run=builder_args["compile_gateware"],
                            build_dir=build_dir,
                            **parser.toolchain_argdict)
