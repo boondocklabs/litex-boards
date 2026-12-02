@@ -14,23 +14,42 @@ def packet(write, mode, address, data=0, source=0):
 
 
 class ELinkTXWide(Module):
-    """Assemble two 64-bit groups per packet for the quarter-rate serializer."""
+    """Send eLink headers and payloads through the quarter-rate serializer."""
     def __init__(self, fifo, wait):
         self.data = Signal(64)
         self.frame = Signal(4)
         word = Signal(104)
         addr = word[8:40]
-        state = Signal(2)
-        self.comb += [fifo.re.eq((state == 0) & ~wait & fifo.readable),
-            self.data.eq(Mux(state == 1,
-                Cat(Constant(0, 16), addr[28:32], word[3:7], Constant(0, 7), ~word[0],
-                    addr[12:28], Constant(1, 1), word[0], word[1:3], addr[:12]),
-                Mux(state == 2, Cat(word[56:72], word[40:56], word[88:104], word[72:88]), 0))),
-            self.frame.eq(Mux(state == 1, 7, Mux(state == 2, 15, 0)))]
-        self.sync += [If(fifo.re, word.eq(fifo.dout), state.eq(1)),
-                      If(state == 1, state.eq(2)),
-                      If(state == 2, state.eq(3)),
-                      If(state == 3, state.eq(0))]
+        # Write, 64-bit data mode, zero control mode, and an aligned address.
+        burst_write = (fifo.dout[:8] == 0x07) & (fifo.dout[8:11] == 0)
+        can_extend = Signal()
+        next_address = Signal(30)  # Doubleword address with a carry bit to reject wraparound.
+        self.sync += If(fifo.re,
+            word.eq(fifo.dout),
+            can_extend.eq(burst_write),
+            next_address.eq(fifo.dout[11:40] + 1),
+        )
+
+        self.submodules.fsm = fsm = FSM(reset_state="IDLE")
+        fsm.act("IDLE",
+            If(~wait & fifo.readable, fifo.re.eq(1), NextState("HEADER")),
+        )
+        fsm.act("HEADER",
+            self.data.eq(Cat(Constant(0, 16), addr[28:32], word[3:7], Constant(0, 7), ~word[0],
+                addr[12:28], Constant(1, 1), word[0], word[1:3], addr[:12])),
+            self.frame.eq(0b0111),
+            NextState("PAYLOAD"),
+        )
+        fsm.act("PAYLOAD",
+            self.data.eq(Cat(word[56:72], word[40:56], word[88:104], word[72:88])),
+            self.frame.eq(0b1111),
+            # Holding FRAME high sends another payload at the receiver's
+            # implicit next address. WAIT ends the burst after this payload.
+            If(~wait & fifo.readable & can_extend & burst_write & (next_address == fifo.dout[11:40]),
+                fifo.re.eq(1),
+            ).Else(NextState("GAP")),
+        )
+        fsm.act("GAP", NextState("IDLE"))
 
 
 class ELinkRX(Module):
@@ -161,12 +180,22 @@ class ELinkPHY(Module):
         self.comb += rx_wait.eq(rx_fifo.almost_full | ~self.chip_nreset)
         self.specials += [Instance("OBUFDS", i_I=rx_wait, o_O=wait_pad.rd_p, o_OB=wait_pad.rd_n),
                          Instance("OBUFDS", i_I=rx_wait, o_O=wait_pad.wr_p, o_OB=wait_pad.wr_n)]
-        tx_wait = Signal()
-        tx_wait_async = Signal()
         rd_wait = platform.request("elink_tx_rd_wait")
         wr_pad = platform.request("elink_tx_wr_wait")
-        self.specials += Instance("IBUFDS", p_DIFF_TERM="TRUE", i_I=wr_pad.p, i_IB=wr_pad.n, o_O=tx_wait_async)
-        self.specials += MultiReg(rd_wait | tx_wait_async, tx_wait, "etx_div4")
+        wr_wait = Signal()
+        rd_wait_sync, wr_wait_sync = Signal(), Signal()
+        self.specials += Instance("IBUFDS", p_DIFF_TERM="TRUE", i_I=wr_pad.p, i_IB=wr_pad.n, o_O=wr_wait)
+        self.specials += [MultiReg(rd_wait, rd_wait_sync, "etx"), MultiReg(wr_wait, wr_wait_sync, "etx")]
+        # Synchronize at wire rate so a continuous burst can stop promptly.
+        # Stretch short WAIT pulses so the related quarter-rate clock sees them.
+        wait_now = rd_wait_sync | wr_wait_sync
+        wait_history = Signal(3)
+        self.sync.etx += wait_history.eq(Cat(wait_now, wait_history[:2]))
+        tx_wait = Signal()
+        # Sample halfway through the serializer group to leave time for the
+        # FIFO and framing decision on the next rising edge.
+        self.specials += Instance("FDRE", p_IS_C_INVERTED=1, i_C=self.cd_etx_div4.clk,
+            i_CE=1, i_D=wait_now | (wait_history != 0), i_R=ResetSignal("etx_div4"), o_Q=tx_wait)
         self.submodules.tx = ClockDomainsRenamer("etx_div4")(ELinkTXWide(tx_fifo, tx_wait))
         tx_pad = platform.request("elink_tx")
         for i in range(9):

@@ -2,6 +2,7 @@
 """Wire-level packet checks for the native Epiphany transport."""
 import unittest
 from migen import Module, Signal, ClockDomain
+from migen.genlib.fifo import SyncFIFO
 from migen.sim import run_simulation
 from litex_boards.cores.epiphany_elink import ELinkTXWide, ELinkRX, ELinkPacketFIFO
 
@@ -13,16 +14,16 @@ class PacketPort:
         self.writable, self.readable = Signal(reset=1), Signal()
 
 
-def make_packet(address, data, source, write=1, mode=3):
-    return write | (mode << 1) | (address << 8) | (data << 40) | (source << 72)
+def make_packet(address, data, source, write=1, mode=3, control=0):
+    return write | (mode << 1) | (control << 3) | (address << 8) | (data << 40) | (source << 72)
 
 
-def wire_pairs(address, data, source, write=1, mode=3):
+def wire_pairs(address, data, source, write=1, mode=3, control=0):
     # Pairs are ordered as bytes captured on rising and falling RX clock edges.
     values = [0x0000 if write else 0x0080,
               (address >> 20) & 255 | (((address >> 12) & 255) << 8),
               ((address >> 4) & 255) | (((address & 15) << 4 | mode << 2 | write << 1 | 1) << 8)]
-    values[0] |= (address >> 28) << 8
+    values[0] |= ((control << 4) | (address >> 28)) << 8
     for value in (data, source):
         values += [((value >> 24) & 255) | (((value >> 16) & 255) << 8),
                    ((value >> 8) & 255) | ((value & 255) << 8)]
@@ -81,6 +82,62 @@ class TestELink(unittest.TestCase):
                         observed.append((value >> 8) | ((value & 255) << 8))
         run_simulation(dut, bench())
         self.assertEqual(observed, wire_pairs(address, low, high))
+
+    def transmit_frames(self, packets, stall_after_header=False):
+        dut = Module()
+        dut.submodules.fifo = fifo = SyncFIFO(104, 16)
+        wait = Signal(reset=1)
+        dut.submodules.tx = tx = ELinkTXWide(fifo, wait)
+        frames = []
+
+        def bench():
+            for item in packets:
+                yield fifo.din.eq(make_packet(*item))
+                yield fifo.we.eq(1)
+                yield
+            yield fifo.we.eq(0)
+            yield wait.eq(0)
+            remaining_stall = 0
+            framed = False
+            for _ in range(4 * len(packets) + 15):
+                yield
+                frame, data = (yield tx.frame), (yield tx.data)
+                for pair in range(4):
+                    if frame & (1 << (3 - pair)):
+                        if not framed:
+                            frames.append([])
+                        value = (data >> (16 * pair)) & 0xffff
+                        frames[-1].append((value >> 8) | ((value & 255) << 8))
+                        framed = True
+                    else:
+                        framed = False
+                if stall_after_header and frame == 0b0111 and len(frames) == 1:
+                    remaining_stall = 4
+                    yield wait.eq(1)
+                elif remaining_stall:
+                    remaining_stall -= 1
+                    if remaining_stall == 0:
+                        yield wait.eq(0)
+
+        run_simulation(dut, bench())
+        return frames
+
+    def test_transmit_sequential_writes_as_bursts(self):
+        addresses = [0x80804000, 0x80804008, 0x80804010, 0x80804020, 0x80804028,
+                     0x80804030, 0x80804038, 0xffffffff - 7, 0]
+        packets = [(address, 0x12345670 + i, 0x90abcdef - i) for i, address in enumerate(addresses)]
+        packets[4] += (1, 2)     # Narrow write terminates the burst.
+        packets[5] += (0, 3)     # Reads always carry their own header.
+        packets[6] += (1, 3, 5)  # Special control mode always carries its own header.
+        expected = [wire_pairs(*item) for item in packets]
+        self.assertEqual(self.transmit_frames(packets),
+                         [expected[0] + expected[1][3:] + expected[2][3:]] + expected[3:])
+
+    def test_transmit_wait_ends_burst_and_preserves_queued_payloads(self):
+        packets = [(0x80804000 + 8 * i, 0x12345670 + i, 0x90abcdef - i) for i in range(3)]
+        expected = [wire_pairs(*item) for item in packets]
+        self.assertEqual(self.transmit_frames(packets, stall_after_header=True),
+                         [expected[0], expected[1] + expected[2][3:]])
 
 
 class TestPacketFIFO(unittest.TestCase):
