@@ -122,6 +122,8 @@ Build with `--with-elink-hp-dma --vivado-route-directive Explore` in place of
 `--with-elink-dma`. This variant uses the boot-configured 64-bit HP0 port.
 The HP0 engine issues up to sixteen 64-bit beats per burst. A 32-entry
 FIFO overlaps DDR bursts with eLink packets carrying 64-bit payloads.
+DDR reads for host-to-Epiphany transfers can have four bursts outstanding.
+The engine issues addresses independently of the ordered read data channel.
 The DMA frontend allows sixteen tagged read requests in flight and retires
 responses in order. A final 32-bit word uses a 32-bit packet. GP1 keeps its
 32-bit MMIO frontend. The Rust driver uses the same coherent DDR buffer ABI.

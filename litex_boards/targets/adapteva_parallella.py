@@ -131,7 +131,6 @@ class ELinkHPDMA(Module):
         error = Signal()
         ddr_error = Signal()
         link_error = Signal()
-        ddr_index = Signal(12)
         issued = Signal(12)
         retired = Signal(12)
         total = Signal(12)
@@ -153,9 +152,6 @@ class ELinkHPDMA(Module):
         link_done = Signal()
         return_address = Signal(32)
         ddr_remaining = Signal(12)
-        beats_left = Signal(5)
-        burst = Signal(5)
-        ddr_address = Signal(32)
         link_address = Signal(32)
 
         # The address, data and response channels advance independently.
@@ -174,6 +170,16 @@ class ELinkHPDMA(Module):
         writing = Signal()
         write_limit = 4
 
+        read_index = Signal(12)
+        reads_left = Signal(12)
+        read_burst = Signal(5)
+        read_offset = Signal(4)
+        reads_pending = Signal(3)
+        ar_fire = Signal()
+        r_last = Signal()
+        reading = Signal()
+        read_limit = 4
+
         self.submodules.queue = queue = stream.SyncFIFO([("data", 64)], 32, buffered=True)
         self.submodules.ddr_fsm = ddr = FSM(reset_state="IDLE")
 
@@ -184,9 +190,13 @@ class ELinkHPDMA(Module):
                      & (~self.command.storage[2] | (~self.command.storage[1] & ~self.words.storage[0]))),
             start.eq(~active & self.command.re & self.command.storage[0] & valid),
             self.status.status.eq(Cat(active, error | ddr_error | link_error, ~active)),
-            burst.eq(Mux(ddr_remaining > 16, 16, ddr_remaining)),
-            ddr_address.eq(base + (ddr_index << 3)),
-            hp.ar.addr.eq(ddr_address), hp.aw.addr.eq(base + (write_index << 3)),
+            hp.ar.addr.eq(base + (read_index << 3)), hp.aw.addr.eq(base + (write_index << 3)),
+            read_burst.eq(Mux(reads_left > 16, 16, reads_left)),
+            reading.eq(ddr.ongoing("READ")),
+            hp.ar.valid.eq(reading & (reads_left != 0) & (reads_pending < read_limit)),
+            hp.r.ready.eq(reading & (reads_pending != 0) & queue.sink.ready),
+            ar_fire.eq(hp.ar.valid & hp.ar.ready),
+            r_last.eq((read_offset == 15) | (ddr_remaining == 1)),
             write_burst.eq(Mux(addresses_left > write_beats, write_beats,
                 Mux(coherent & words[0] & (addresses_left == 4), 3, addresses_left))),
             # A four-beat coherent ACP write requires every byte strobe. Split
@@ -201,7 +211,7 @@ class ELinkHPDMA(Module):
             b_fire.eq(hp.b.valid & hp.b.ready),
             hp.ar.size.eq(3), hp.aw.size.eq(3),
             hp.ar.burst.eq(1), hp.aw.burst.eq(1),
-            hp.ar.len.eq(burst - 1), hp.aw.len.eq(write_burst - 1),
+            hp.ar.len.eq(read_burst - 1), hp.aw.len.eq(write_burst - 1),
             hp.w.data.eq(queue.source.data),
             hp.w.last.eq((burst_offset == write_beats - 1) | (ddr_remaining == 1) | split_tail),
             hp.w.strb.eq(Mux((ddr_remaining == 1) & words[0], 0x0f, 0xff)),
@@ -234,7 +244,7 @@ class ELinkHPDMA(Module):
                 & (link.push.packet[8:40] == 0x8e000000 + (retired << 3))),
             link.push.ready.eq(~push_expected | queue.sink.ready),
             push_take.eq(link.push.valid & push_expected & queue.sink.ready),
-            queue.sink.valid.eq(Mux(push, link.push.valid & push_expected, Mux(to_core, ddr.ongoing("R") & hp.r.valid,
+            queue.sink.valid.eq(Mux(push, link.push.valid & push_expected, Mux(to_core, reading & (reads_pending != 0) & hp.r.valid,
                 active & head_valid))),
             queue.sink.data.eq(Mux(push, link.push.packet[40:104], Mux(to_core, hp.r.data,
                 Mux(bypass, link.rx.packet[40:104], slots[retire_slot])))),
@@ -260,26 +270,36 @@ class ELinkHPDMA(Module):
 
         ddr.act("IDLE",
             If(start,
-                NextValue(ddr_index, 0), NextValue(ddr_error, 0),
+                NextValue(ddr_error, 0),
                 NextValue(ddr_remaining, (self.words.storage + 1) >> 1),
-                If(self.command.storage[1], NextState("AR")).Else(NextState("WRITE")),
+                If(self.command.storage[1], NextState("READ")).Else(NextState("WRITE")),
             )
         )
-        ddr.act("AR", hp.ar.valid.eq(1),
-            If(hp.ar.ready, NextValue(beats_left, burst), NextState("R")))
-        ddr.act("R", hp.r.ready.eq(queue.sink.ready),
-            If(hp.r.valid & queue.sink.ready,
-                If((hp.r.resp != 0) | (hp.r.last != (beats_left == 1)), NextValue(ddr_error, 1)),
+        ddr.act("READ",
+            If(hp.r.valid & hp.r.ready,
+                If((hp.r.resp != 0) | (hp.r.last != r_last), NextValue(ddr_error, 1)),
                 NextValue(ddr_remaining, ddr_remaining - 1),
-                NextValue(ddr_index, ddr_index + 1), NextValue(beats_left, beats_left - 1),
-                If(ddr_remaining == 1, NextState("DONE"))
-                .Elif(beats_left == 1, NextState("AR")),
+                If(ddr_remaining == 1, NextState("DONE")),
             )
         )
         ddr.act("WRITE",
             If(hp.w.valid & hp.w.ready, NextValue(ddr_remaining, ddr_remaining - 1)),
             If(b_fire & (hp.b.resp != 0), NextValue(ddr_error, 1)),
             If((ddr_remaining == 0) & (responses_pending == 0), NextState("DONE")),
+        )
+
+        # Issue addresses and retire ordered read beats independently. The
+        # output FIFO can backpressure R while up to four addresses are pending.
+        read_end = hp.r.valid & hp.r.ready & r_last
+        self.sync += If(start,
+            read_index.eq(0), reads_left.eq((self.words.storage + 1) >> 1),
+            read_offset.eq(0), reads_pending.eq(0),
+        ).Elif(reading,
+            If(ar_fire, read_index.eq(read_index + read_burst),
+               reads_left.eq(reads_left - read_burst)),
+            If(hp.r.valid & hp.r.ready, read_offset.eq(read_offset + 1)),
+            If(ar_fire != read_end,
+               reads_pending.eq(Mux(ar_fire, reads_pending + 1, reads_pending - 1))),
         )
 
         self.sync += If(start,

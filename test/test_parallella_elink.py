@@ -240,6 +240,56 @@ class TestHostInterface(unittest.TestCase):
 
 
 class TestCoherentDMA(unittest.TestCase):
+    def test_overlaps_ddr_read_bursts_and_preserves_order(self):
+        from litex.soc.interconnect import axi
+        from litex_boards.targets.adapteva_parallella import ELinkHPDMA
+
+        link = Record([
+            ("write", 1),
+            *[(name, [("valid", 1), ("ready", 1), ("packet", 104)]) for name in ("tx", "rx", "push")],
+        ])
+        bus = axi.AXIInterface(data_width=64, address_width=32, id_width=3, version="axi3",
+                               aw_user_width=5, ar_user_width=5)
+        dut = ELinkHPDMA(link, bus, coherent=True)
+        addresses, packets, blocked = [], [], []
+
+        def bench():
+            yield dut.base.storage.eq(0x100000)
+            yield dut.words.storage.eq(125)
+            yield dut.command.storage.eq(3)
+            yield dut.command.re.eq(1)
+            yield bus.ar.ready.eq(1)
+            yield
+            yield dut.command.re.eq(0)
+            beat = 0
+            for cycle in range(360):
+                yield bus.r.valid.eq(len(addresses) == 4 and beat < 63)
+                yield bus.r.last.eq(beat in (15, 31, 47, 62))
+                yield bus.r.data.eq((beat << 32) | (0x12340000 + beat))
+                yield link.tx.ready.eq(cycle > 55 and cycle % 3 != 0)
+                yield
+                if (yield bus.ar.valid):
+                    self.assertEqual((yield bus.ar.id), 0)
+                    addresses.append(((yield bus.ar.addr), (yield bus.ar.len) + 1))
+                if (yield bus.r.valid):
+                    if (yield bus.r.ready):
+                        beat += 1
+                    else:
+                        blocked.append(beat)
+                if (yield link.tx.valid) and (yield link.tx.ready):
+                    packets.append((yield link.tx.packet))
+                if (yield dut.status.status) & 4:
+                    self.assertEqual((yield dut.status.status), 4)
+                    return
+            self.fail("DMA did not complete")
+
+        run_simulation(dut, bench())
+        self.assertEqual(addresses, [(0x100000 + i * 128, length)
+                                     for i, length in enumerate((16, 16, 16, 15))])
+        self.assertEqual(packets, [make_packet(0x80804000 + i * 8, 0x12340000 + i, i,
+                                              mode=2 if i == 62 else 3) for i in range(63)])
+        self.assertTrue(blocked)
+
     def test_cache_line_writes_and_partial_tail(self):
         from litex.soc.interconnect import axi
         from litex_boards.targets.adapteva_parallella import ELinkHPDMA
