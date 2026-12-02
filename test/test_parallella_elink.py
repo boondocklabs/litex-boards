@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Wire-level packet checks for the native Epiphany transport."""
 import unittest
-from migen import Module, Signal, ClockDomain
+from migen import Module, Signal, ClockDomain, Record
 from migen.genlib.fifo import SyncFIFO
 from migen.sim import run_simulation
 from litex_boards.cores.epiphany_elink import ELinkTXWide, ELinkRX, ELinkPacketFIFO
@@ -237,3 +237,58 @@ class TestHostInterface(unittest.TestCase):
         run_simulation(dut, {"ps7": host(), "etx_div4": link()},
                        clocks={"ps7": 10, "etx_div4": 14, "erx": 6})
         self.assertEqual(observed, [make_packet(0x808f042c, 1, 0, mode=2)])
+
+
+class TestCoherentDMA(unittest.TestCase):
+    def test_cache_line_writes_and_partial_tail(self):
+        from litex.soc.interconnect import axi
+        from litex_boards.targets.adapteva_parallella import ELinkHPDMA
+
+        link = Record([
+            ("write", 1),
+            *[(name, [("valid", 1), ("ready", 1), ("packet", 104)]) for name in ("tx", "rx", "push")],
+        ])
+        bus = axi.AXIInterface(data_width=64, address_width=32, id_width=3, version="axi3",
+                               aw_user_width=5, ar_user_width=5)
+        dut = ELinkHPDMA(link, bus, coherent=True)
+        addresses, strobes = [], []
+
+        def bench():
+            yield dut.base.storage.eq(0x100000)
+            yield dut.words.storage.eq(15)
+            yield dut.command.storage.eq(1)
+            yield dut.command.re.eq(1)
+            yield link.tx.ready.eq(1)
+            yield bus.aw.ready.eq(1)
+            yield bus.w.ready.eq(1)
+            yield
+            yield dut.command.re.eq(0)
+            replies = []
+            for _ in range(100):
+                yield
+                if (yield link.tx.valid):
+                    request = (yield link.tx.packet)
+                    mode = (request >> 1) & 3
+                    address = request >> 72
+                    replies.append(make_packet(address, address, 0, mode=mode))
+                yield link.rx.valid.eq(bool(replies))
+                if replies:
+                    yield link.rx.packet.eq(replies.pop(0))
+                if (yield bus.aw.valid):
+                    self.assertEqual((yield bus.aw.user), 1)
+                    self.assertEqual((yield bus.aw.cache), 0xf)
+                    addresses.append(((yield bus.aw.addr), (yield bus.aw.len) + 1))
+                yield bus.b.valid.eq(0)
+                if (yield bus.w.valid):
+                    last = (yield bus.w.last)
+                    strobes.append(((yield bus.w.strb), last))
+                    yield bus.b.valid.eq(last)
+                if (yield dut.status.status) & 4:
+                    self.assertEqual((yield dut.status.status), 4)
+                    return
+            self.fail("DMA did not complete")
+
+        run_simulation(dut, bench())
+        self.assertEqual(addresses, [(0x100000, 4), (0x100020, 3), (0x100038, 1)])
+        self.assertEqual(strobes, [(0xff, 0)] * 3 + [(0xff, 1)] +
+                         [(0xff, 0)] * 2 + [(0xff, 1), (0x0f, 1)])

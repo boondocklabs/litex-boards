@@ -17,6 +17,29 @@ from litex_boards.platforms import adapteva_parallella
 from litex_boards.cores.epiphany_elink import EpiphanyELink
 
 
+def add_axi_acp_slave(ps):
+    bus = axi.AXIInterface(data_width=64, address_width=32, id_width=3, version="axi3",
+                           clock_domain="ps7", aw_user_width=5, ar_user_width=5)
+    ps.add_ps7_config({
+        "PCW_USE_S_AXI_ACP": 1,
+        "PCW_USE_DEFAULT_ACP_USER_VAL": 0,
+        "PCW_S_AXI_ACP_FREQMHZ": 100,
+    })
+    ps.cpu_params["i_S_AXI_ACP_ACLK"] = ClockSignal("ps7")
+    for name, inputs, outputs in (
+        ("aw", "valid addr burst len size id lock prot cache qos user", "ready"),
+        ("w",  "valid last id data strb", "ready"),
+        ("b",  "ready", "valid id resp"),
+        ("ar", "valid addr burst len size id lock prot cache qos user", "ready"),
+        ("r",  "ready", "valid last id resp data"),
+    ):
+        channel = getattr(bus, name)
+        for direction, fields in (("i", inputs), ("o", outputs)):
+            for field in fields.split():
+                ps.cpu_params[f"{direction}_S_AXI_ACP_{name.upper()}{field.upper()}"] = getattr(channel, field)
+    return bus
+
+
 # eLink DMA ----------------------------------------------------------------------------------------
 
 class ELinkDMA(Module):
@@ -78,9 +101,9 @@ class ELinkDMA(Module):
 
 
 class ELinkHPDMA(Module):
-    """Overlap 64-bit HP0 bursts with tagged eLink transfers through a FIFO."""
+    """Overlap 64-bit DDR bursts with tagged eLink transfers through a FIFO."""
 
-    def __init__(self, link, hp):
+    def __init__(self, link, hp, coherent=False):
         self.command = CSRStorage(3, name="dma_command")
         self.words = CSRStorage(13, name="dma_words")
         self.status = CSRStatus(3, name="dma_status")
@@ -140,7 +163,9 @@ class ELinkHPDMA(Module):
         write_index = Signal(12)
         addresses_left = Signal(12)
         write_burst = Signal(5)
-        burst_offset = Signal(4)
+        write_beats = 4 if coherent else 16
+        burst_offset = Signal(max=write_beats)
+        split_tail = Signal()
         data_pending = Signal(3)
         responses_pending = Signal(3)
         aw_fire = Signal()
@@ -153,7 +178,7 @@ class ELinkHPDMA(Module):
         self.submodules.ddr_fsm = ddr = FSM(reset_state="IDLE")
 
         self.comb += [
-            # A 128-byte aligned base and 16-beat bursts stay within 4 KiB pages.
+            # A 128-byte aligned base keeps these bursts within 4 KiB pages.
             valid.eq((self.words.storage != 0) & (self.words.storage <= 4096)
                      & (self.base.storage[:7] == 0)
                      & (~self.command.storage[2] | (~self.command.storage[1] & ~self.words.storage[0]))),
@@ -162,7 +187,11 @@ class ELinkHPDMA(Module):
             burst.eq(Mux(ddr_remaining > 16, 16, ddr_remaining)),
             ddr_address.eq(base + (ddr_index << 3)),
             hp.ar.addr.eq(ddr_address), hp.aw.addr.eq(base + (write_index << 3)),
-            write_burst.eq(Mux(addresses_left > 16, 16, addresses_left)),
+            write_burst.eq(Mux(addresses_left > write_beats, write_beats,
+                Mux(coherent & words[0] & (addresses_left == 4), 3, addresses_left))),
+            # A four-beat coherent ACP write requires every byte strobe. Split
+            # a final four-beat burst with a 32-bit tail into three plus one.
+            split_tail.eq(coherent & words[0] & (ddr_remaining == 2) & (burst_offset == 2)),
             writing.eq(ddr.ongoing("WRITE")),
             hp.aw.valid.eq(writing & (addresses_left != 0) & (responses_pending < write_limit)),
             hp.w.valid.eq(writing & (data_pending != 0) & queue.source.valid),
@@ -173,7 +202,8 @@ class ELinkHPDMA(Module):
             hp.ar.size.eq(3), hp.aw.size.eq(3),
             hp.ar.burst.eq(1), hp.aw.burst.eq(1),
             hp.ar.len.eq(burst - 1), hp.aw.len.eq(write_burst - 1),
-            hp.w.data.eq(queue.source.data), hp.w.last.eq((burst_offset == 15) | (ddr_remaining == 1)),
+            hp.w.data.eq(queue.source.data),
+            hp.w.last.eq((burst_offset == write_beats - 1) | (ddr_remaining == 1) | split_tail),
             hp.w.strb.eq(Mux((ddr_remaining == 1) & words[0], 0x0f, 0xff)),
             total.eq((words + 1) >> 1),
             short_word.eq(words[0] & (issued == total - 1)),
@@ -210,6 +240,14 @@ class ELinkHPDMA(Module):
                 Mux(bypass, link.rx.packet[40:104], slots[retire_slot])))),
             queue.source.ready.eq(Mux(to_core, write_pop, hp.w.valid & hp.w.ready)),
         ]
+        if coherent:
+            # AxUSER[0] and AxCACHE[1] select SCU snooping. Use the same
+            # security domain as the Parallella bootloader's Linux handoff.
+            self.comb += [
+                hp.aw.user.eq(1), hp.ar.user.eq(1),
+                hp.aw.cache.eq(0b1111), hp.ar.cache.eq(0b1111),
+                hp.aw.prot.eq(0), hp.ar.prot.eq(0),
+            ]
         self.sync += [
             If(~active & self.command.re & self.command.storage[0], error.eq(~valid)),
             If(start,
@@ -250,7 +288,7 @@ class ELinkHPDMA(Module):
         ).Elif(writing,
             If(aw_fire, write_index.eq(write_index + write_burst),
                addresses_left.eq(addresses_left - write_burst)),
-            If(hp.w.valid & hp.w.ready, burst_offset.eq(burst_offset + 1)),
+            If(hp.w.valid & hp.w.ready, burst_offset.eq(Mux(hp.w.last, 0, burst_offset + 1))),
             If(aw_fire != w_last, data_pending.eq(Mux(aw_fire, data_pending + 1, data_pending - 1))),
             If(aw_fire != b_fire,
                responses_pending.eq(Mux(aw_fire, responses_pending + 1, responses_pending - 1))),
@@ -314,7 +352,7 @@ class ELinkHPDMA(Module):
 class BaseSoC(Module):
     """PS-hosted LiteX CSRs at 0x40000000, using the board bootloader's PS setup."""
 
-    def __init__(self, variant="z7010", toolchain="vivado", elink_source=None, build_dir="build", with_elink_dma=False, with_elink_hp_dma=False, with_elink_ddr=False, with_elink=False, elink_tx_frequency=400):
+    def __init__(self, variant="z7010", toolchain="vivado", elink_source=None, build_dir="build", with_elink_dma=False, with_elink_hp_dma=False, with_elink_ddr=False, with_elink=False, elink_tx_frequency=400, with_elink_acp_dma=False):
         self.platform = platform = adapteva_parallella.Platform(variant=variant, toolchain=toolchain)
         self.submodules.ps = ps = Zynq7000(platform, "standard")
         # This port is absent from the PS7 IP in Vivado 2017.2.
@@ -325,12 +363,15 @@ class BaseSoC(Module):
             "PCW_FPGA0_PERIPHERAL_FREQMHZ": 100,
         })
 
-        if with_elink_ddr and not with_elink_hp_dma:
-            raise ValueError("--with-elink-ddr requires --with-elink-hp-dma.")
-        hp = ps.add_axi_hp_slave(data_width=64, clock_freq=100e6) if with_elink_hp_dma else None
+        with_ddr_dma = with_elink_hp_dma or with_elink_acp_dma
+        if with_elink_ddr and not with_ddr_dma:
+            raise ValueError("--with-elink-ddr requires --with-elink-hp-dma or --with-elink-acp-dma.")
+        # Reserve HP0 when the independent external DDR aperture uses HP1.
+        hp = ps.add_axi_hp_slave(data_width=64, clock_freq=100e6) if with_elink_hp_dma or with_elink_ddr else None
+        dma_port = add_axi_acp_slave(ps) if with_elink_acp_dma else hp
         external = ps.add_axi_hp_slave(data_width=64, clock_freq=100e6) if with_elink_ddr else None
         external_enable = CSRStorage(1, name="external_enable") if with_elink_ddr else None
-        if (with_elink_dma or with_elink_hp_dma) and not (with_elink or elink_source):
+        if (with_elink_dma or with_ddr_dma) and not (with_elink or elink_source):
             raise ValueError("--with-elink-dma requires --elink-source")
         if with_elink or elink_source is not None:
             # PS I2C0 reaches the board's VDD_DSP regulator through PL.
@@ -357,7 +398,7 @@ class BaseSoC(Module):
                 dma_bus = axi.AXIInterface(data_width=32, address_width=32, id_width=12, version="axi3")
                 self.submodules += ClockDomainsRenamer("ps7")(axi.AXIArbiter([gp1, dma_bus], link))
             packet_dma = None
-            if with_elink_hp_dma:
+            if with_ddr_dma:
                 packet_dma = Record([
                     ("write", 1), ("tx", [("valid", 1), ("ready", 1), ("packet", 104)]),
                     ("rx", [("valid", 1), ("ready", 1), ("packet", 104)]),
@@ -385,8 +426,8 @@ class BaseSoC(Module):
             ram_port = memory.get_port(write_capable=True, we_granularity=8, clock_domain="ps7")
             self.specials += ram_port
             self.submodules.dma = ClockDomainsRenamer("ps7")(ELinkDMA(dma_bus, ram_port))
-        if with_elink_hp_dma:
-            self.submodules.dma = ClockDomainsRenamer("ps7")(ELinkHPDMA(packet_dma, hp))
+        if with_ddr_dma:
+            self.submodules.dma = ClockDomainsRenamer("ps7")(ELinkHPDMA(packet_dma, dma_port, with_elink_acp_dma))
         self.submodules += ClockDomainsRenamer("ps7")(axi.AXILite2CSR(csr_lite, csr))
         registers = [ident, scratch]
         if with_elink or elink_source is not None:
@@ -395,14 +436,21 @@ class BaseSoC(Module):
             diag = CSRStatus(32, name="elink_diagnostics")
             self.comb += diag.status.eq(self.elink.rx_diagnostics)
             registers.extend((status, diag))
-        if with_elink_dma or with_elink_hp_dma:
+        if with_elink_dma or with_ddr_dma:
             registers.extend((self.dma.command, self.dma.words, self.dma.status))
-        if with_elink_hp_dma:
+        if with_ddr_dma:
             registers.extend([self.dma.base, *self.dma.counters])
         if with_elink_ddr:
             signature = CSRStatus(32, name="external_ddr_signature")
             self.comb += signature.status.eq(0x44445231)
             registers.extend((signature, external_enable))
+        if with_elink_acp_dma:
+            if not with_elink_ddr:
+                registers.extend((CSRStatus(32, name="external_ddr_signature"),
+                                  CSRStatus(32, name="external_enable")))
+            signature = CSRStatus(32, name="dma_coherent_signature")
+            self.comb += signature.status.eq(0x41435031)
+            registers.append(signature)
         self.submodules += ClockDomainsRenamer("ps7")(csr_bus.CSRBank(registers, bus=csr))
 
 
@@ -416,6 +464,7 @@ def main():
     parser.add_target_argument("--elink-source", type=Path, help="Deprecated compatibility option; enables native eLink.")
     dma_options = parser.target_group.add_mutually_exclusive_group()
     dma_options.add_argument("--with-elink-hp-dma", action="store_true", help="Add the HP0 DDR DMA engine.")
+    dma_options.add_argument("--with-elink-acp-dma", action="store_true", help="Add the cache-coherent ACP DDR DMA engine.")
     dma_options.add_argument("--with-elink-dma", action="store_true", help="Add the SRAM staging DMA engine.")
     parser.add_target_argument("--with-elink-ddr", action="store_true",
                                help="Add bounded Epiphany access to reserved DDR through HP1.")
@@ -428,7 +477,7 @@ def main():
     if args.build:
         builder_args = parser.builder_argdict
         build_dir = builder_args["output_dir"] or f"build/parallella-{args.variant}"
-        soc = BaseSoC(variant=args.variant, toolchain=args.toolchain, elink_source=args.elink_source, build_dir=build_dir, with_elink_dma=args.with_elink_dma, with_elink_hp_dma=args.with_elink_hp_dma, with_elink_ddr=args.with_elink_ddr, with_elink=args.with_elink, elink_tx_frequency=args.elink_tx_frequency)
+        soc = BaseSoC(variant=args.variant, toolchain=args.toolchain, elink_source=args.elink_source, build_dir=build_dir, with_elink_dma=args.with_elink_dma, with_elink_hp_dma=args.with_elink_hp_dma, with_elink_ddr=args.with_elink_ddr, with_elink=args.with_elink, elink_tx_frequency=args.elink_tx_frequency, with_elink_acp_dma=args.with_elink_acp_dma)
         soc.platform.build(soc, build_name="parallella", run=builder_args["compile_gateware"],
                            build_dir=build_dir,
                            **parser.toolchain_argdict)

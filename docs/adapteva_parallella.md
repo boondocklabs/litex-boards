@@ -211,9 +211,23 @@ The existing wait ioctl synchronizes the cache after all HP0 writes complete.
 The benchmark requires an idle core and idle DMA channels, and restores
 the descriptor and source SRAM after testing.
 
+## Cache-coherent DDR DMA through the Zynq ACP
+
+Use `--with-elink-acp-dma` in place of `--with-elink-hp-dma`. This routes the
+same DMA engine to the 64-bit ACP at 100 MHz. Coherent writes use four-beat
+cache-line bursts and split a partial final word when required by the ACP.
+The ACP uses secure AXI transactions to match the Parallella Linux boot
+configuration. The optional external DDR aperture still uses HP1.
+
+The CSR at offset `0x54` reports `0x41435031` for ACP gateware. The Rust
+driver uses that signature to configure coherent allocations and omit
+explicit cache synchronization. The two read slots still have separate CPU
+and DMA ownership. Use the existing `parallella bench` modes to compare ACP
+with HP0. Unload the module before switching between the two bitstreams.
+
 ## External DDR for Epiphany programs
 
-Build the HP0 target with `--with-elink-hp-dma --with-elink-ddr`.
+Build the DDR DMA target with `--with-elink-ddr` and either DMA port option.
 The optional HP1 path translates eLink addresses `0x8e000000–0x8fffffff`
 to the Zynq DDR carve-out at `0x3e000000–0x3fffffff`. Use the Parallella
 Linux device tree with System RAM ending at `0x3dffffff`.
