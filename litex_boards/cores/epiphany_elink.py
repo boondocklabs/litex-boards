@@ -77,7 +77,8 @@ class ELinkRX(Module):
 
 class ELinkPHY(Module):
     """7-series source-synchronous DDR I/O, clocks, and Epiphany reset sequencing."""
-    def __init__(self, platform, tx_fifo, rx_fifo):
+    def __init__(self, platform, tx_fifo, rx_fifo, tx_frequency=400):
+        tx_divider = {300: 4, 400: 3}[tx_frequency]
         self.soft_reset = Signal()
         self.active = Signal()
         self.chip_nreset = Signal()
@@ -100,8 +101,9 @@ class ELinkPHY(Module):
         ]
         self.specials += Instance("MMCME2_BASE", p_CLKIN1_PERIOD=10.0,
             p_CLKFBOUT_MULT_F=12.0, p_DIVCLK_DIVIDE=1,
-            p_CLKOUT0_DIVIDE_F=2.0, p_CLKOUT1_DIVIDE=4,
-            p_CLKOUT2_DIVIDE=4, p_CLKOUT2_PHASE=90.0, p_CLKOUT3_DIVIDE=6, p_CLKOUT4_DIVIDE=16,
+            p_CLKOUT0_DIVIDE_F=2.0, p_CLKOUT1_DIVIDE=tx_divider,
+            p_CLKOUT2_DIVIDE=tx_divider, p_CLKOUT2_PHASE=90.0,
+            p_CLKOUT3_DIVIDE=6, p_CLKOUT4_DIVIDE=4 * tx_divider,
             i_CLKIN1=ClockSignal("ps7"), i_CLKFBIN=fb, o_CLKFBOUT=fb,
             i_RST=ResetSignal("ps7") | hold, i_PWRDWN=0, o_LOCKED=locked,
             **{"o_CLKOUT"+str(i): signal for i, signal in enumerate(outputs)})
@@ -241,10 +243,10 @@ class ELinkPacketFIFO(Module):
 
 class EpiphanyELink(Module):
     """AXI host requests, tagged DMA packets and bounded DDR access over native eLink."""
-    def __init__(self, platform, bus, dma=None, external=None, external_enable=None):
+    def __init__(self, platform, bus, dma=None, external=None, external_enable=None, tx_frequency=400):
         self.submodules.tx_fifo = tx = ClockDomainsRenamer({"write": "ps7", "read": "etx_div4"})(ELinkPacketFIFO())
         self.submodules.rx_fifo = rx = ClockDomainsRenamer({"write": "erx", "read": "ps7"})(ELinkPacketFIFO())
-        self.submodules.phy = phy = ELinkPHY(platform, tx, rx)
+        self.submodules.phy = phy = ELinkPHY(platform, tx, rx, tx_frequency)
         self.active = phy.active
         self.chip_nreset = phy.chip_nreset
         self.rx_diagnostics = phy.rx_diagnostics

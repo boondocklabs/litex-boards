@@ -314,7 +314,7 @@ class ELinkHPDMA(Module):
 class BaseSoC(Module):
     """PS-hosted LiteX CSRs at 0x40000000, using the board bootloader's PS setup."""
 
-    def __init__(self, variant="z7010", toolchain="vivado", elink_source=None, build_dir="build", with_elink_dma=False, with_elink_hp_dma=False, with_elink_ddr=False, with_elink=False):
+    def __init__(self, variant="z7010", toolchain="vivado", elink_source=None, build_dir="build", with_elink_dma=False, with_elink_hp_dma=False, with_elink_ddr=False, with_elink=False, elink_tx_frequency=400):
         self.platform = platform = adapteva_parallella.Platform(variant=variant, toolchain=toolchain)
         self.submodules.ps = ps = Zynq7000(platform, "standard")
         # This port is absent from the PS7 IP in Vivado 2017.2.
@@ -364,7 +364,7 @@ class BaseSoC(Module):
                     ("push", [("valid", 1), ("ready", 1), ("packet", 104)]),
                 ])
             self.submodules.elink = EpiphanyELink(platform, link, packet_dma,
-                                                 external, external_enable.storage if with_elink_ddr else None)
+                                                 external, external_enable.storage if with_elink_ddr else None, elink_tx_frequency)
 
         lite = axi.AXILiteInterface(data_width=32, address_width=32)
         csr = csr_bus.Interface(data_width=32, address_width=14, alignment=32)
@@ -420,13 +420,15 @@ def main():
     parser.add_target_argument("--with-elink-ddr", action="store_true",
                                help="Add bounded Epiphany access to reserved DDR through HP1.")
     parser.add_target_argument("--with-elink", action="store_true", help="Add the native Migen eLink controller.")
+    parser.add_target_argument("--elink-tx-frequency", type=int, choices=(300, 400), default=400,
+                               help="FPGA eLink TX clock in MHz; RX remains at 300 MHz.")
     args = parser.parse_args()
     if args.load:
         parser.error("Program the bitstream from Linux with parallella-fpga-load.")
     if args.build:
         builder_args = parser.builder_argdict
         build_dir = builder_args["output_dir"] or f"build/parallella-{args.variant}"
-        soc = BaseSoC(variant=args.variant, toolchain=args.toolchain, elink_source=args.elink_source, build_dir=build_dir, with_elink_dma=args.with_elink_dma, with_elink_hp_dma=args.with_elink_hp_dma, with_elink_ddr=args.with_elink_ddr, with_elink=args.with_elink)
+        soc = BaseSoC(variant=args.variant, toolchain=args.toolchain, elink_source=args.elink_source, build_dir=build_dir, with_elink_dma=args.with_elink_dma, with_elink_hp_dma=args.with_elink_hp_dma, with_elink_ddr=args.with_elink_ddr, with_elink=args.with_elink, elink_tx_frequency=args.elink_tx_frequency)
         soc.platform.build(soc, build_name="parallella", run=builder_args["compile_gateware"],
                            build_dir=build_dir,
                            **parser.toolchain_argdict)
