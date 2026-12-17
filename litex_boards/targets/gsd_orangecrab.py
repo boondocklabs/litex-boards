@@ -282,10 +282,16 @@ class BaseSoC(SoCCore):
                 self.comb += ddram_pads.gnd.eq(0)
             self.comb += self.crg.stop.eq(self.ddrphy.init.stop)
             self.comb += self.crg.reset.eq(self.ddrphy.init.reset)
+            # Buffer the bank command FIFOs to shorten the path back to the crossbar.
+            from litedram.core.controller import ControllerSettings
+            settings = ControllerSettings()
+            if sdram_cmd_gearing == "x1" and sys_clk_freq == 100e6:
+                settings = ControllerSettings(cmd_buffer_buffered=True, cmd_buffer_depth=2)
             self.add_sdram("sdram",
-                phy           = self.ddrphy,
-                module        = sdram_module(sys_clk_freq, sdram_rate),
-                l2_cache_size = kwargs.get("l2_size", 8192)
+                controller_settings = settings,
+                phy                 = self.ddrphy,
+                module              = sdram_module(sys_clk_freq, sdram_rate),
+                l2_cache_size       = kwargs.get("l2_size", 8192)
             )
 
         # Leds -------------------------------------------------------------------------------------
