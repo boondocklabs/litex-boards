@@ -19,6 +19,7 @@ from litex.soc.cores.clock import *
 from litex.soc.integration.soc import *
 from litex.soc.integration.builder import *
 from litex.soc.cores.led import LedChaser
+from litex.soc.interconnect.csr import CSRStorage
 
 from litedram.modules import MT41K64M16, MT41K128M16, MT41K256M16, MT41K512M16
 from litedram.phy import ECP5DDRPHY
@@ -72,7 +73,8 @@ class _CRG(LiteXModule):
 
 
 class _CRGSDRAM(LiteXModule):
-    def __init__(self, platform, sys_clk_freq, with_usb_pll=False, with_dfu_rst=True, sdram_rate="1:2"):
+    def __init__(self, platform, sys_clk_freq, with_usb_pll=False, with_dfu_rst=True,
+        sdram_rate="1:2", sdram_cmd_gearing="x2"):
         self.rst = Signal()
         self.cd_init     = ClockDomain()
         self.cd_por      = ClockDomain()
@@ -136,20 +138,30 @@ class _CRGSDRAM(LiteXModule):
                 "25F": ("X0/Y26/ECLKSYNC1_BK6", "X0/Y25/CLKDIV1"),
                 "85F": ("X0/Y47/ECLKSYNC1_BK6", "X0/Y46/CLKDIV1"),
             }["25F" if "25F" in platform.device else "85F"]
-            pll.create_clkout(self.cd_sys4x_i, 4*sys_clk_freq)
+            # With x1 commands only the left-side data banks need the edge clock.
+            # Keep PLL feedback on the unshifted PHY output and drive CK separately.
+            direct = sdram_cmd_gearing == "x1"
+            pll.create_clkout(self.cd_sys4x_i, 4*sys_clk_freq, uses_dpa=not direct)
             pll.create_clkout(self.cd_sys2x_i, 2*sys_clk_freq)
-            pll.create_clkout(self.cd_init, 24e6)
-            sys4x_clk_ecsout = Signal()
-            sys2x_e = Signal()
-            self.specials += [
-                # The DDR3 pads span both device sides (DQ/DQS left, A/BA right): the edge clock
-                # crosses through the bridge as at 1:2.
-                Instance("ECLKBRIDGECS",
+            # A 400 MHz VCO divides exactly to 25 MHz for PHY initialization.
+            pll.create_clkout(self.cd_init, 25e6 if direct and sys_clk_freq == 100e6 else 24e6)
+            if direct:
+                self.cd_sys4x_ck = ClockDomain(reset_less=True)
+                ck_phase = 45 if sys_clk_freq == 100e6 else 90
+                pll.create_clkout(self.cd_sys4x_ck, 4*sys_clk_freq, phase=ck_phase, with_reset=False)
+                pll.expose_dpa()
+                sys4x_e = self.cd_sys4x_i.clk
+            else:
+                # x2 address/command outputs on the right also need the edge clock.
+                sys4x_e = Signal()
+                self.specials += Instance("ECLKBRIDGECS",
                     i_CLK0   = self.cd_sys4x_i.clk,
                     i_SEL    = 0,
-                    o_ECSOUT = sys4x_clk_ecsout),
+                    o_ECSOUT = sys4x_e)
+            sys2x_e = Signal()
+            self.specials += [
                 Instance("ECLKSYNCB",
-                    i_ECLKI = sys4x_clk_ecsout,
+                    i_ECLKI = sys4x_e,
                     i_STOP  = self.stop,
                     o_ECLKO = self.cd_sys4x.clk),
                 Instance("CLKDIVF",
@@ -201,10 +213,11 @@ class _CRGSDRAM(LiteXModule):
 
 class BaseSoC(SoCCore):
     def __init__(self, revision="0.2", device="25F", sys_clk_freq=48e6, toolchain="trellis",
-        sdram_device    = "MT41K64M16",
-        sdram_rate      = "1:2",
-        with_dfu_rst    = True,
-        with_led_chaser = True,
+        sdram_device      = "MT41K64M16",
+        sdram_rate        = "1:2",
+        with_dfu_rst      = True,
+        with_led_chaser   = True,
+        sdram_cmd_gearing = "x2",
         **kwargs):
         platform = gsd_orangecrab.Platform(revision=revision, device=device ,toolchain=toolchain)
 
@@ -215,8 +228,12 @@ class BaseSoC(SoCCore):
         kwargs["uart_name"] = uart_name
 
         # CRG --------------------------------------------------------------------------------------
-        crg_cls      = _CRGSDRAM if kwargs.get("integrated_main_ram_size", 0) == 0 else _CRG
-        crg_kwargs   = {"sdram_rate": sdram_rate} if crg_cls is _CRGSDRAM else {}
+        crg_cls = _CRGSDRAM if kwargs.get("integrated_main_ram_size", 0) == 0 else _CRG
+        if sdram_cmd_gearing == "x1" and (crg_cls is not _CRGSDRAM or sdram_rate != "1:4"):
+            raise ValueError("x1 command gearing requires external SDRAM with --sdram-rate 1:4.")
+        crg_kwargs = {}
+        if crg_cls is _CRGSDRAM:
+            crg_kwargs = dict(sdram_rate=sdram_rate, sdram_cmd_gearing=sdram_cmd_gearing)
         self.crg = crg_cls(platform, sys_clk_freq, with_usb_pll=(uart_name == "usb_acm"), with_dfu_rst=with_dfu_rst, **crg_kwargs)
 
         # SoCCore ----------------------------------------------------------------------------------
@@ -232,6 +249,19 @@ class BaseSoC(SoCCore):
             }
             sdram_module = available_sdram_modules.get(sdram_device)
 
+            phy_kwargs = {}
+            if sdram_cmd_gearing == "x1":
+                phy_kwargs["cmd_gearing"] = "x1"
+                # PHASESEL=10 selects CLKOS3. Step on a falling edge of bit 1, then retrain.
+                self.ddr_phase = CSRStorage(2, description="DDR CK phase direction (bit 0) and step (bit 1).")
+                pll = self.crg.pll
+                self.comb += [
+                    pll.phase_sel.eq(2),
+                    pll.phase_dir.eq(self.ddr_phase.storage[0]),
+                    pll.phase_step.eq(self.ddr_phase.storage[1]),
+                    pll.phase_load.eq(0),
+                ]
+
             ddram_pads = platform.request("ddram")
             # 1:2: DDR3 at 2x sys. 1:4: DDR3 at 4x sys.
             if sdram_rate == "1:2":
@@ -243,7 +273,8 @@ class BaseSoC(SoCCore):
                 pads         = ddram_pads,
                 sys_clk_freq = sys_clk_freq,
                 dm_remapping = {0:1, 1:0},
-                cmd_delay    = 0 if sys_clk_freq > 64e6 else 100)
+                cmd_delay    = 0 if sys_clk_freq > 64e6 or sdram_cmd_gearing == "x1" else 100,
+                **phy_kwargs)
             self.ddrphy.settings.rtt_nom = "disabled"
             if hasattr(ddram_pads, "vccio"):
                 self.comb += ddram_pads.vccio.eq(0b111111)
@@ -272,19 +303,21 @@ def main():
     parser.add_target_argument("--revision",        default="0.2",            help="Board Revision (0.1 or 0.2).")
     parser.add_target_argument("--device",          default="25F",            help="ECP5 device (25F, 45F or 85F).")
     parser.add_target_argument("--sdram-device",    default="MT41K64M16",     help="SDRAM device (MT41K64M16, MT41K128M16, MT41K256M16 or MT41K512M16).")
-    parser.add_target_argument("--sdram-rate",      default="1:2", choices=["1:2", "1:4"], help="SDRAM controller:DRAM clock ratio.")
+    parser.add_target_argument("--sdram-rate",        default="1:2", choices=["1:2", "1:4"], help="SDRAM controller:DRAM clock ratio.")
+    parser.add_target_argument("--sdram-cmd-gearing", default="x2", choices=["x1", "x2"],    help="DDR command gearing (x1 uses direct ECLK and requires 1:4).")
     parser.add_target_argument("--with-spi-sdcard", action="store_true",      help="Enable SPI-mode SDCard support.")
     parser.add_target_argument("--without-dfu-rst", action="store_true",      help="Disable DFU Reset when pressing Button for 1s.")
     args = parser.parse_args()
 
     soc = BaseSoC(
-        toolchain    = args.toolchain,
-        revision     = args.revision,
-        device       = args.device,
-        sdram_device = args.sdram_device,
-        sdram_rate   = args.sdram_rate,
-        sys_clk_freq = args.sys_clk_freq,
-        with_dfu_rst = not args.without_dfu_rst,
+        toolchain         = args.toolchain,
+        revision          = args.revision,
+        device            = args.device,
+        sdram_device      = args.sdram_device,
+        sdram_rate        = args.sdram_rate,
+        sdram_cmd_gearing = args.sdram_cmd_gearing,
+        sys_clk_freq      = args.sys_clk_freq,
+        with_dfu_rst      = not args.without_dfu_rst,
         **parser.soc_argdict)
     if args.with_spi_sdcard:
         soc.add_spi_sdcard()
